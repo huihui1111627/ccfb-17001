@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>冰雕节园区 · 资源回收器</title>
+<style>
+  :root { --bg:#0b1020; --panel:#141b2e; --line:#26314f; --txt:#dbe4ff; --dim:#8b98c0; --red:#ff4d5e; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--txt); height:100vh; display:flex; flex-direction:column;
+         font:13px/1.5 -apple-system,"PingFang SC","Helvetica Neue",sans-serif; }
+  header { display:flex; align-items:center; gap:16px; padding:8px 14px; background:var(--panel);
+           border-bottom:1px solid var(--line); flex-wrap:wrap; }
+  h1 { font-size:15px; margin:0; white-space:nowrap; }
+  .stat { color:var(--dim); white-space:nowrap; } .stat b { color:var(--txt); font-size:15px; }
+  .cleaner-on { color:#4ade80; font-weight:700; }
+  .cleaner-off { color:var(--red); font-weight:700; }
+  .legend { color:var(--dim); font-size:12px; }
+  .legend i { display:inline-block; width:9px; height:9px; border-radius:50%; margin:0 3px 0 8px; }
+  #sampleNote { color:#ffd166; font-size:12px; }
+  main { flex:1; display:flex; min-height:0; }
+  #cv { flex:1; display:block; cursor:crosshair; }
+  aside { width:380px; border-left:1px solid var(--line); background:var(--panel); display:flex; flex-direction:column; }
+  .tabs { display:flex; border-bottom:1px solid var(--line); }
+  .tabs button { flex:1; background:none; border:none; color:var(--dim); padding:8px 4px; cursor:pointer; font-size:12px; }
+  .tabs button.on { color:var(--txt); border-bottom:2px solid #4cc9f0; }
+  #panel { flex:1; overflow-y:auto; padding:6px; }
+  .row { padding:5px 8px; border-radius:6px; margin-bottom:4px; background:#1a2340; word-break:break-all; }
+  .row.red { background:#3a1524; border:1px solid var(--red); }
+  .row .why { color:var(--dim); font-size:12px; }
+  .row.red .why { color:#ffb3ba; }
+  .cyc { color:var(--dim); font-size:11px; margin:8px 2px 2px; border-top:1px dashed var(--line); padding-top:4px; }
+  .empty { color:var(--dim); padding:10px; }
+  #detail { border-top:1px solid var(--line); padding:8px 10px; font-size:12px; color:var(--dim);
+            max-height:160px; overflow:auto; }
+  #detail b { color:var(--txt); }
+  select { background:#1a2340; color:var(--txt); border:1px solid var(--line); border-radius:4px; padding:3px 6px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>🧊 冰雕节园区 · 资源回收器</h1>
+  <span id="stats"></span>
+  <span class="legend" id="legend"></span>
+  <select id="nsFilter"><option value="">全部命名空间</option></select>
+  <span id="sampleNote"></span>
+</header>
+<main>
+  <canvas id="cv"></canvas>
+  <aside>
+    <div class="tabs">
+      <button data-t="deleting" class="on">删除中</button>
+      <button data-t="blocked">卡住 🔴</button>
+      <button data-t="events">回收记录</button>
+      <button data-t="invalid">声明错误</button>
+    </div>
+    <div id="panel"></div>
+    <div id="detail">点击图中的节点查看对象详情</div>
+  </aside>
+</main>
+<script>
+const KIND_COLOR = {Show:'#ffd166', Replica:'#4cc9f0', Config:'#80ed99', Volume:'#c77dff', Ticket:'#ff9f1c', Merchant:'#ff6b6b'};
+const MAXN = 1400;
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+let nodes = new Map();   // uid -> {x,y,vx,vy,d,blocked}
+let edges = [];
+let state = null, events = [];
+let selected = null;
+let tab = 'deleting';
+let nsFilter = '';
+let nsFilled = false;
+
+document.getElementById('legend').innerHTML =
+  Object.entries(KIND_COLOR).map(([k,c]) => `<i style="background:${c}"></i>${k}`).join('');
+
+document.querySelectorAll('.tabs button').forEach(b => b.onclick = () => {
+  tab = b.dataset.t;
+  document.querySelectorAll('.tabs button').forEach(x => x.classList.toggle('on', x === b));
+  renderPanel();
+});
+document.getElementById('nsFilter').onchange = e => { nsFilter = e.target.value; nodes.clear(); };
+
+async function poll() {
+  try {
+    const [s, e] = await Promise.all([
+      fetch('/api/state').then(r => r.json()),
+      fetch('/api/events').then(r => r.json()),
+    ]);
+    state = s; events = e || [];
+    if (!nsFilled) {
+      nsFilled = true;
+      const sel = document.getElementById('nsFilter');
+      [...new Set(s.objects.map(o => o.ns))].sort().forEach(ns => {
+        const op = document.createElement('option'); op.value = ns; op.textContent = ns; sel.appendChild(op);
+      });
+    }
+    syncGraph(); renderStats(); renderPanel(); renderDetail();
+  } catch (err) { /* 下一轮再试 */ }
+}
+
+function syncGraph() {
+  let vis = state.objects.filter(o => !nsFilter || o.ns === nsFilter);
+  let note = '';
+  if (vis.length > MAXN) {
+    const hot = vis.filter(o => o.term || o.blocked);
+    const rest = vis.filter(o => !o.term && !o.blocked);
+    const room = MAXN - hot.length, step = rest.length / Math.max(room, 1), sample = [];
+    for (let i = 0; i < rest.length && sample.length < room; i += step) sample.push(rest[Math.floor(i)]);
+    vis = hot.concat(sample);
+    note = `图抽样显示 ${vis.length}/${state.total} 个对象`;
+  }
+  document.getElementById('sampleNote').textContent = note;
+  const seen = new Set();
+  for (const o of vis) {
+    seen.add(o.uid);
+    let n = nodes.get(o.uid);
+    if (!n) {
+      n = { x: cv.width/2 + (Math.random()-0.5)*300, y: cv.height/2 + (Math.random()-0.5)*300, vx: 0, vy: 0 };
+      nodes.set(o.uid, n);
+    }
+    n.d = o; n.blocked = o.blocked;
+  }
+  for (const uid of [...nodes.keys()]) if (!seen.has(uid)) nodes.delete(uid);
+  edges = [];
+  for (const o of vis) for (const u of (o.owners || [])) if (nodes.has(u)) edges.push([u, o.uid]);
+}
+
+function tick() {
+  const ns = [...nodes.values()];
+  for (let i = 0; i < ns.length; i++) for (let j = i+1; j < ns.length; j++) {
+    const a = ns[i], b = ns[j];
+    let dx = a.x-b.x, dy = a.y-b.y;
+    const d2 = dx*dx + dy*dy + 0.01;
+    if (d2 > 90000) continue;
+    const f = 60/d2; dx *= f; dy *= f;
+    a.vx += dx; a.vy += dy; b.vx -= dx; b.vy -= dy;
+  }
+  for (const [u, v] of edges) {
+    const a = nodes.get(u), b = nodes.get(v);
+    if (!a || !b) continue;
+    let dx = b.x-a.x, dy = b.y-a.y;
+    const d = Math.sqrt(dx*dx + dy*dy) || 1, f = (d-50)*0.002;
+    dx *= f; dy *= f;
+    a.vx += dx; a.vy += dy; b.vx -= dx; b.vy -= dy;
+  }
+  const cx = cv.width/2, cy = cv.height/2;
+  for (const n of ns) {
+    n.vx += (cx-n.x)*0.0004; n.vy += (cy-n.y)*0.0004;
+    n.vx *= 0.85; n.vy *= 0.85;
+    n.x += n.vx; n.y += n.vy;
+  }
+}
+
+function draw() {
+  ctx.fillStyle = '#0b1020'; ctx.fillRect(0, 0, cv.width, cv.height);
+  ctx.strokeStyle = 'rgba(140,160,220,0.15)'; ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (const [u, v] of edges) {
+    const a = nodes.get(u), b = nodes.get(v);
+    if (!a || !b) continue;
+    ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y);
+  }
+  ctx.stroke();
+  for (const [uid, n] of nodes) {
+    const d = n.d;
+    ctx.beginPath();
+    ctx.arc(n.x, n.y, d.kind === 'Show' ? 6 : 3.5, 0, 7);
+    ctx.fillStyle = n.blocked ? '#ff4d5e' : (d.term ? '#5b6685' : (KIND_COLOR[d.kind] || '#aaa'));
+    ctx.fill();
+    if (n.blocked) {
+      ctx.strokeStyle = '#ff4d5e'; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(n.x, n.y, 9, 0, 7); ctx.stroke();
+    }
+    if (selected === uid) {
+      ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.arc(n.x, n.y, 11, 0, 7); ctx.stroke();
+    }
+  }
+}
+
+function renderStats() {
+  document.getElementById('stats').innerHTML =
+    `<span class="stat">对象 <b>${state.total}</b></span> ` +
+    `<span class="stat">删除中 <b>${state.deleting.length}</b></span> ` +
+    `<span class="stat">卡住 <b style="color:var(--red)">${state.blocked.length}</b></span> ` +
+    `<span class="stat">回收周期 <b>${state.cycle}</b></span> ` +
+    `<span class="stat">tick <b>${state.tick}</b></span> ` +
+    `<span class="${state.cleanerUp ? 'cleaner-on' : 'cleaner-off'}">清理组件${state.cleanerUp ? '在线' : '离线'}</span>`;
+}
+
+function renderPanel() {
+  const p = document.getElementById('panel');
+  if (!state) return;
+  if (tab === 'deleting') {
+    const blockedSet = new Set(state.blocked.map(b => b.uid));
+    p.innerHTML = state.deleting.map(d =>
+      `<div class="row${blockedSet.has(d.uid) ? ' red' : ''}"><div>${d.obj}</div>` +
+      `<div class="why">${d.reasons.join('；')}</div></div>`).join('') ||
+      '<div class="empty">没有正在删除的对象</div>';
+  } else if (tab === 'blocked') {
+    p.innerHTML = state.blocked.map(b =>
+      `<div class="row red"><div>🔴 ${b.obj} · 已卡 ${b.waited} 拍</div>` +
+      `<div class="why">${b.reasons.join('；')}</div></div>`).join('') ||
+      '<div class="empty">没有被拦住的删除</div>';
+  } else if (tab === 'events') {
+    p.innerHTML = [...events].reverse().map(e => {
+      let h = `<div class="cyc">回收周期 #${e.cycle} · tick ${e.tick}</div>`;
+      for (const d of (e.deleted || []))
+        h += `<div class="row"><div>🗑 ${d.obj}</div><div class="why">${d.why}</div></div>`;
+      for (const er of (e.errors || []))
+        h += `<div class="row red"><div>⚠ ${er.obj}</div><div class="why">属主声明 ${er.ref} — ${er.reason},已拦截不删</div></div>`;
+      for (const b of (e.blocked || []))
+        h += `<div class="row red"><div>🔴 ${b.obj}</div><div class="why">${b.reasons.join('；')}</div></div>`;
+      return h;
+    }).join('') || '<div class="empty">还没有回收记录</div>';
+  } else if (tab === 'invalid') {
+    p.innerHTML = state.invalids.map(i =>
+      `<div class="row red"><div>⚠ ${i.obj}</div>` +
+      `<div class="why">声明的属主 ${i.ref} — ${i.reason},已拦截不删</div></div>`).join('') ||
+      '<div class="empty">没有写错的属主声明</div>';
+  }
+}
+
+function renderDetail() {
+  const el = document.getElementById('detail');
+  if (!selected || !state) { el.textContent = '点击图中的节点查看对象详情'; return; }
+  const o = state.objects.find(x => x.uid === selected);
+  if (!o) { el.textContent = '对象已删除'; selected = null; return; }
+  const byUID = new Map(state.objects.map(x => [x.uid, x]));
+  const owners = (o.owners || []).map(u => { const p = byUID.get(u); return p ? `${p.kind}/${p.ns}/${p.name}` : u + '(不存在)'; });
+  const deps = state.objects.filter(x => (x.owners || []).includes(o.uid))
+    .map(x => `${x.kind}/${x.ns}/${x.name}`);
+  el.innerHTML = `<b>${o.kind}/${o.ns}/${o.name}</b><br>uid: ${o.uid}<br>` +
+    `属主: ${owners.join(', ') || '无'}<br>下属: ${deps.slice(0, 8).join(', ') || '无'}${deps.length > 8 ? ` …共${deps.length}个` : ''}<br>` +
+    `终结标记: ${(o.finalizers || []).join(', ') || '无'}<br>` +
+    `状态: ${o.blocked ? '🔴 删除被拦住' : (o.term ? '删除中' : '正常')}`;
+}
+
+cv.addEventListener('click', e => {
+  const r = cv.getBoundingClientRect();
+  const mx = e.clientX - r.left, my = e.clientY - r.top;
+  let best = null, bd = 144;
+  for (const [uid, n] of nodes) {
+    const d = (n.x-mx)*(n.x-mx) + (n.y-my)*(n.y-my);
+    if (d < bd) { bd = d; best = uid; }
+  }
+  selected = best;
+  renderDetail();
+});
+
+function frame() {
+  if (cv.width !== cv.clientWidth || cv.height !== cv.clientHeight) {
+    cv.width = cv.clientWidth; cv.height = cv.clientHeight;
+  }
+  tick(); draw();
+  requestAnimationFrame(frame);
+}
+setInterval(poll, 1000);
+poll();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
